@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import hashlib
 import json
 import re
 import time
@@ -9,7 +10,7 @@ from http import HTTPStatus
 from operator import add
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, List, Optional
+from typing import Any, List, Literal, Optional
 
 import numpy as np
 import ray
@@ -23,6 +24,7 @@ from xtuner.v1.utils import get_logger
 
 from .chat_template import canonicalize_messages_for_chat_template
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
+from .multimodal import collect_image_data, image_token_spans, image_trace_metadata
 from .request_gate import (
     FORWARD_TIMEOUT,
     PendingBackendError,
@@ -121,7 +123,7 @@ def _is_complete_turn(response: dict | None) -> bool:
     return all(choice.get("finish_reason") in COMPLETE_TURN_FINISH_REASONS for choice in choices)
 
 
-def _extract_turn_finish_reason(response: dict | None, fmt: str) -> str | None:
+def _extract_turn_finish_reason(response: dict | None, fmt: str) -> Literal["stop", "length"] | None:
     """Normalize successful protocol terminals without changing backend settlement rules."""
     if response is None or _is_error_payload(response):
         return None
@@ -370,6 +372,7 @@ class SessionServer:
     """
 
     supports_routed_experts_start_len: bool = False
+    multimodal_trace_image_token_id: int | None = None
     request_gate: RequestGate | None = None
     defer_forward_timeouts: bool = False
     observation_dir: str | None = None
@@ -389,7 +392,14 @@ class SessionServer:
         defer_forward_timeouts: bool = False,
         observation_dir: str | None = None,
         run_id: str | None = None,
+        multimodal_trace_image_token_id: int | None = None,
     ):
+        if multimodal_trace_image_token_id is not None:
+            if type(multimodal_trace_image_token_id) is not int or multimodal_trace_image_token_id < 0:
+                raise ValueError("Multimodal trace prefix reuse requires a valid image_token_id")
+            if cross_weight_update_rollout is None:
+                raise ValueError("Multimodal trace prefix reuse requires SessionServer request leases")
+        self.multimodal_trace_image_token_id = multimodal_trace_image_token_id
         self.worker_base_url = worker_base_url.rstrip("/")
         self.observation_dir = observation_dir
         self.run_id = run_id
@@ -484,6 +494,26 @@ class SessionServer:
         else:
             openai_messages = req_body["messages"]
             openai_tools = req_body.get("tools", None)
+
+        if collect_image_data(openai_messages):
+            if req_body.get("stream"):
+                raise ValueError("Multimodal training traces require non-stream generation")
+            if req_body.get("mm_processor_kwargs") or req_body.get("media_io_kwargs"):
+                raise ValueError("Multimodal training traces currently require default image processing")
+            worker_req = {
+                k: v
+                for k, v in req_body.items()
+                if k
+                not in _SESSION_SERVER_ONLY_KEYS
+                | {"input_ids", "logprobs", "top_logprobs", "routed_experts_start_len"}
+            }
+            worker_req.update(
+                return_token_ids=True,
+                return_routed_experts=self.enable_return_routed_experts,
+                return_logprob=True,
+                include_stop_str_in_output=True,
+            )
+            return worker_req
 
         # Defensive scrub: an earlier round may have rendered ``<|im_end|>`` into
         # an assistant text block (e.g. via ``include_stop_str_in_output``); if
@@ -620,6 +650,86 @@ class SessionServer:
             if isinstance(msg, dict) and "content" in msg:
                 msg["content"], _ = _strip_stop_word(msg["content"], self.stop_word)
 
+        images = collect_image_data(messages)
+        if images:
+            prompt_ids = worker_resp.get("prompt_token_ids")
+            if (
+                not isinstance(prompt_ids, list)
+                or not prompt_ids
+                or any(type(token) is not int or token < 0 for token in prompt_ids)
+            ):
+                raise RuntimeError("Multimodal traces require actual prompt_token_ids from the inference backend")
+            if not isinstance(output_token_ids, list) or any(
+                type(token) is not int or token < 0 for token in output_token_ids
+            ):
+                raise RuntimeError("Multimodal response requires actual output_ids from the inference backend")
+            output_logprobs = _extract_output_logprobs(output_token_logprobs, output_token_ids)
+            if routed_experts_start_len:
+                raise ValueError("Native multimodal prompts require complete routing rows")
+            reuse_prefix = self.multimodal_trace_image_token_id is not None
+            if reuse_prefix and lease is None:
+                raise RuntimeError("Multimodal trace prefix reuse requires a SessionServer request lease")
+            routes = None
+            if raw_routed_expert is not None:
+                routes = await self._decode_routed_experts(raw_routed_expert)
+                if routes.ndim != 3 or len(routes) != routed_expert_row_count(len(prompt_ids) + len(output_token_ids)):
+                    raise ValueError("R3 response length does not match the native image prompt")
+                routes = np.concatenate([np.zeros((1, *routes.shape[1:]), dtype=routes.dtype), routes], axis=0)
+            elif self.enable_return_routed_experts:
+                raise RuntimeError("Multimodal response is missing routed_experts")
+            full_messages = [*messages, assistant_msg]
+            response = TokenizedSegment(
+                text="",
+                token_ids=output_token_ids,
+                labels=output_token_ids,
+                logprobs=output_logprobs,
+                tool_call_count=len(assistant_msg.get("tool_calls") or []),
+                messages=full_messages if lease else None,
+                tools=tools if lease else None,
+                finish_reason=turn_finish if lease else None,
+                request_id=lease.request_id if lease else None,
+                model_step=lease.model_step if lease else None,
+                routed_experts_shared=lease is not None,
+            )
+            if reuse_prefix:
+                await self._commit_multimodal_prefix(session_id, prompt_ids, images, routes, response)
+                return worker_resp
+
+            prompt_expert = None
+            if routes is not None:
+                prompt_expert = ray.put(routes[: len(prompt_ids)])
+                response.expert_key = ray.put(routes[len(prompt_ids) :])
+            prompt_key = (
+                "native-mm:"
+                + (lease.request_id + ":" if lease else "")
+                + hashlib.sha256(json.dumps(messages, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            )
+            full_key = (
+                prompt_key
+                + ":"
+                + hashlib.sha256(json.dumps(assistant_msg, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            )
+            # 真实 token、logprob 和路由已对齐，可以提交这次请求的快照。
+            response.text = full_key[len(prompt_key) :]
+            entries = [
+                (
+                    prompt_key,
+                    TokenizedSegment(
+                        text=prompt_key,
+                        token_ids=prompt_ids,
+                        expert_key=prompt_expert,
+                        image_data=images,
+                        request_id=lease.request_id if lease else None,
+                        model_step=lease.model_step if lease else None,
+                        routed_experts_shared=lease is not None,
+                    ),
+                ),
+                (full_key, response),
+            ]
+            for key, segment in entries:
+                await self.store.insert.remote(session_id, key, segment)
+            return worker_resp
+
         # Render OpenAI prompts for the prefix-cache key boundary.
         old_prompt = self.tokenizer.apply_chat_template(
             canonicalize_messages_for_chat_template(messages),
@@ -743,6 +853,56 @@ class SessionServer:
 
         return worker_resp
 
+    async def _commit_multimodal_prefix(
+        self,
+        session_id: str,
+        prompt_ids: list[int],
+        images: list[str],
+        routes: np.ndarray | None,
+        response: TokenizedSegment,
+    ) -> None:
+        image_token_id = self.multimodal_trace_image_token_id
+        assert image_token_id is not None and response.messages is not None
+        if image_token_id in response.token_ids:
+            raise ValueError("Native multimodal response contains an image placeholder without replayable image data")
+        if routes is not None and not all(routes.shape[1:]):
+            raise ValueError("Native multimodal routed experts require token, layer, and expert dimensions")
+        spans = image_token_spans(prompt_ids, image_token_id, len(images))
+        transcript, image_keys = image_trace_metadata(response.messages)
+        if len(image_keys) != len(images):
+            raise ValueError("Native multimodal response adds unsupported image data")
+        response.messages = transcript
+        response.image_keys = []
+        if routes is not None:
+            response.expert_layout = (routes.shape[1], routes.shape[2], routes.dtype.str)
+        prefix, matched_len, matched_images = await self.store.find_multimodal_prefix.remote(
+            session_id, prompt_ids, spans, image_keys, response.expert_layout
+        )
+
+        prompt = None
+        if matched_len < len(prompt_ids):
+            prompt = TokenizedSegment(
+                text="",
+                token_ids=prompt_ids[matched_len:],
+                image_data=images[matched_images:],
+                image_keys=image_keys[matched_images:],
+                expert_key=ray.put(routes[matched_len : len(prompt_ids)]) if routes is not None else None,
+                expert_layout=response.expert_layout,
+                request_id=response.request_id,
+                model_step=response.model_step,
+                routed_experts_shared=True,
+            )
+        if routes is not None:
+            response.expert_key = ray.put(routes[len(prompt_ids) :])
+        # Store 已确认可复用的回复边界，只提交该边界之后的 token、图片与路由。
+        await self.store.commit_multimodal_turn.remote(session_id, prefix, prompt, response)
+        get_logger().info(
+            f"multimodal_trace_prefix session={session_id!r} request_id={response.request_id!r} "
+            f"prompt_len={len(prompt_ids)} matched_len={matched_len} delta_len={len(prompt_ids) - matched_len} "
+            f"matched_images={matched_images} delta_images={len(images) - matched_images} "
+            f"response_len={len(response.token_ids)}"
+        )
+
     @property
     def url(self) -> str:
         """The bound URL for the SessionServer."""
@@ -753,7 +913,7 @@ class SessionServer:
         if self._site is not None:
             return
 
-        self._app = web.Application()
+        self._app = web.Application(client_max_size=64 * 1024 * 1024)
         self._app.router.add_route("*", "/{path:.*}", self._handle_request)
 
         self._runner = web.AppRunner(self._app)
@@ -1491,6 +1651,7 @@ class SessionServerActor:
         defer_forward_timeouts: bool = False,
         observation_dir: str | None = None,
         run_id: str | None = None,
+        multimodal_trace_image_token_id: int | None = None,
     ):
         self.worker_base_url = worker_base_url
         self.tokenizer_path = tokenizer_path
@@ -1503,6 +1664,7 @@ class SessionServerActor:
         self.cross_weight_update_rollout = cross_weight_update_rollout
         self.observation_dir = observation_dir
         self.run_id = run_id
+        self.multimodal_trace_image_token_id = multimodal_trace_image_token_id
         self.server: SessionServer | None = None
 
     @property
@@ -1525,6 +1687,7 @@ class SessionServerActor:
             defer_forward_timeouts=self.defer_forward_timeouts,
             observation_dir=self.observation_dir,
             run_id=self.run_id,
+            multimodal_trace_image_token_id=self.multimodal_trace_image_token_id,
         )
         await self.server.start()
         return self.server.url

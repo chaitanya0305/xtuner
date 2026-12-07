@@ -19,6 +19,7 @@ from xtuner.v1.rl.observability import observe_phase
 
 
 if TYPE_CHECKING:
+    from xtuner.v1.rl.judger import RemoteJudger
     from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 
 
@@ -125,6 +126,7 @@ class TrialContext:
     rollout_ctl: RolloutControllerProxy
     fail_fast: bool = False
     producer_model_step: int | None = None
+    judger: RemoteJudger | None = None
 
     @observe_phase("model/settle")
     async def finish_session(self) -> None:
