@@ -47,21 +47,22 @@ class PassKEstimator(AdvantageEstimator):
         binary_val = np.where(val > 0, 1.0, 0.0)
         c = int(np.sum(binary_val))
 
-        if n < self.k:
-            rho = c / max(n, 1)
-        else:
-            rho = 1.0 - self._comb(n - c, self.k) / max(self._comb(n, self.k), 1e-10)
+        # A group with no correct completion (or only correct ones) carries no pass@k signal:
+        # rho is 0 (or 1), sigma is 0 and every advantage is 0, as in the paper's closed form.
+        if c == 0 or c == n:
+            return torch.zeros_like(rewards)
 
+        # pass@k needs at least k samples. For a smaller group fall back to pass@1 (k=1), whose
+        # closed form is the group-normalized reward, so that incorrect completions keep a
+        # negative advantage.
+        k = self.k if n >= self.k else 1
+        rho = 1.0 - self._comb(n - c, k) / self._comb(n, k)
         sigma = np.sqrt(rho * (1 - rho)) + self.eps
 
         new_reward = np.zeros_like(binary_val, dtype=np.float32)
         new_reward[binary_val > 0] = (1 - rho) / sigma
-
-        if c > 0 and n > 1:
-            cond_prob = self._comb(n - c - 1, self.k - 1) / max(self._comb(n - 1, self.k - 1), 1e-10)
-            new_reward[binary_val == 0] = (1 - rho - cond_prob) / sigma
-        else:
-            new_reward[binary_val == 0] = -1.0 / sigma
+        cond_prob = self._comb(n - c - 1, k - 1) / self._comb(n - 1, k - 1)
+        new_reward[binary_val == 0] = (1 - rho - cond_prob) / sigma
 
         return torch.tensor(new_reward, dtype=rewards.dtype, device=rewards.device)
 
